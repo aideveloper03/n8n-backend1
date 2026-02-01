@@ -1,0 +1,197 @@
+# Sentinel-Gate: Production Docker Compose Configuration
+# Multi-tenant B2B SaaS Orchestration Gateway
+
+version: "3.9"
+
+services:
+  # ===== FastAPI Gateway Service =====
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: sentinel-gate-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # Application Settings
+      - APP_NAME=Sentinel-Gate
+      - APP_ENV=${APP_ENV:-production}
+      - DEBUG=${DEBUG:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      
+      # Supabase Configuration
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      
+      # Redis Configuration
+      - REDIS_URL=redis://redis:6379/0
+      
+      # n8n Internal Configuration
+      - N8N_INTERNAL_URL=http://n8n:5678
+      - N8N_INTERNAL_SECRET=${N8N_INTERNAL_SECRET}
+      
+      # Security Configuration
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - SIGNATURE_MAX_AGE_SECONDS=300
+      
+      # Rate Limiting Defaults
+      - DEFAULT_RATE_LIMIT_RPM=60
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - gateway_net
+    volumes:
+      - ./logs:/app/logs:rw
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # ===== Redis Cache & Rate Limiting =====
+  redis:
+    image: redis:7-alpine
+    container_name: sentinel-gate-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --tcp-backlog 511
+      --timeout 0
+      --tcp-keepalive 300
+      --requirepass ${REDIS_PASSWORD:-sentinel_redis_secure_password}
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-sentinel_redis_secure_password}
+    volumes:
+      - redis_data:/data
+    networks:
+      - gateway_net
+    # Redis is NOT exposed to host - internal only
+    # ports:
+    #   - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-sentinel_redis_secure_password}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # ===== n8n Workflow Automation (ISOLATED) =====
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: sentinel-gate-n8n
+    restart: unless-stopped
+    environment:
+      # Core n8n Configuration
+      - N8N_HOST=n8n
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://n8n:5678/
+      - N8N_WEBHOOK_URL=http://n8n:5678/
+      
+      # Encryption & Security
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      
+      # Execution Settings
+      - EXECUTIONS_MODE=regular
+      - EXECUTIONS_TIMEOUT=300
+      - EXECUTIONS_TIMEOUT_MAX=600
+      - N8N_PAYLOAD_SIZE_MAX=16
+      
+      # Database (SQLite for simplicity, PostgreSQL recommended for production)
+      - DB_TYPE=sqlite
+      - DB_SQLITE_DATABASE=/home/node/.n8n/database.sqlite
+      
+      # Logging
+      - N8N_LOG_LEVEL=info
+      - N8N_LOG_OUTPUT=console
+      
+      # Disable public API (security)
+      - N8N_PUBLIC_API_DISABLED=true
+      
+      # Metrics (internal)
+      - N8N_METRICS=true
+      - N8N_METRICS_INCLUDE_DEFAULT_METRICS=true
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - gateway_net
+    # CRITICAL: n8n is NOT exposed to host - only accessible via FastAPI proxy
+    # ports:
+    #   - "5678:5678"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.25'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+# ===== Volumes =====
+volumes:
+  redis_data:
+    driver: local
+    name: sentinel-gate-redis-data
+  n8n_data:
+    driver: local
+    name: sentinel-gate-n8n-data
+
+# ===== Networks =====
+networks:
+  gateway_net:
+    driver: bridge
+    name: sentinel-gateway-network
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/16
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "true"
+      com.docker.network.bridge.enable_ip_masquerade: "true"
